@@ -1,10 +1,8 @@
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
-const CACHE_KEY = "APPLE_MUSIC_RECENT_TRACK";
 const DEFAULT_USER = "noir";
-const DEFAULT_PLAYING_TTL_MS = 5 * 60 * 1000;
-const MIN_PLAYING_TTL_MS = 60 * 1000;
-const MAX_PLAYING_TTL_MS = 15 * 60 * 1000;
+const PLAYING_WINDOW_MS = 3 * 60 * 1000;
+const LIVE_SINGLE_THRESHOLD_MS = 10 * 60 * 1000;
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -56,10 +54,6 @@ function safeHttpsUrl(value) {
   }
 }
 
-function clamp(value, min, max) {
-  return Math.min(Math.max(value, min), max);
-}
-
 function parseListenItem(item) {
   const meta = item?.track_metadata;
   if (!meta || typeof meta !== "object") return null;
@@ -76,16 +70,10 @@ function parseListenItem(item) {
       ? meta.release_name.trim()
       : null;
 
-  const info = meta.additional_info && typeof meta.additional_info === "object"
-    ? meta.additional_info
-    : {};
-
-  const durationMs =
-    typeof info.duration_ms === "number" && Number.isFinite(info.duration_ms)
-      ? info.duration_ms
-      : typeof info.duration === "number" && Number.isFinite(info.duration)
-        ? info.duration * 1000
-        : null;
+  const info =
+    meta.additional_info && typeof meta.additional_info === "object"
+      ? meta.additional_info
+      : {};
 
   const listenedAt =
     typeof item.listened_at === "number" && Number.isFinite(item.listened_at)
@@ -97,17 +85,15 @@ function parseListenItem(item) {
     safeHttpsUrl(info.apple_music_url) ??
     null;
 
-  return { song, artist, album, url, durationMs, listenedAt };
+  return { song, artist, album, url, listenedAt };
 }
 
-async function readStoredTrack(env) {
-  try {
-    const raw = await env.SONG_CACHE.get(CACHE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch (error) {
-    console.error("Could not read track from KV", error);
-    return null;
-  }
+function isCurrentlyPlaying(record, now = Date.now()) {
+  return Boolean(
+    record?.song &&
+      typeof record.last_updated === "number" &&
+      now - record.last_updated < PLAYING_WINDOW_MS,
+  );
 }
 
 async function lookupAppleMusicMetadata(song, artist) {
@@ -139,8 +125,10 @@ async function lookupAppleMusicMetadata(song, artist) {
     const itemArtist = normalize(item.artistName);
     let score = 0;
 
-    if (itemSong === targetSong) score += 4;
-    else if (itemSong.includes(targetSong) || targetSong.includes(itemSong)) score += 2;
+    if (targetSong) {
+      if (itemSong === targetSong) score += 4;
+      else if (itemSong.includes(targetSong) || targetSong.includes(itemSong)) score += 2;
+    }
 
     if (targetArtist) {
       if (itemArtist === targetArtist) score += 4;
@@ -164,6 +152,63 @@ async function lookupAppleMusicMetadata(song, artist) {
   return { url, album_art: albumArt };
 }
 
+function getStateStub(env) {
+  const id = env.MUSIC_STATE.idFromName("global");
+  return env.MUSIC_STATE.get(id);
+}
+
+export class MusicState extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.cached = undefined;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS track_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        payload TEXT NOT NULL
+      )
+    `);
+  }
+
+  getTrack() {
+    if (this.cached !== undefined) {
+      return this.cached;
+    }
+    const row = this.sql
+      .exec("SELECT payload FROM track_state WHERE id = 1")
+      .toArray()[0];
+    this.cached = row ? JSON.parse(row.payload) : null;
+    return this.cached;
+  }
+
+  setTrack(record) {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO track_state (id, payload) VALUES (1, ?)",
+      JSON.stringify(record),
+    );
+    this.cached = record;
+    return record;
+  }
+
+  enrichIfMatching(song, artist, lastUpdated, url, albumArt) {
+    const current = this.getTrack();
+    if (
+      !current ||
+      current.song !== song ||
+      current.artist !== artist ||
+      current.last_updated !== lastUpdated
+    ) {
+      return current;
+    }
+    const updated = {
+      ...current,
+      url: current.url ?? url ?? null,
+      album_art: current.album_art ?? albumArt ?? null,
+    };
+    return this.setTrack(updated);
+  }
+}
+
 async function handleSubmitListens(body, env) {
   const listenType = body?.listen_type;
   const items = Array.isArray(body?.payload) ? body.payload : [];
@@ -179,7 +224,9 @@ async function handleSubmitListens(body, env) {
         item.listenedAt > latest.listenedAt ? item : latest,
       );
 
-  const existing = await readStoredTrack(env);
+  const stub = getStateStub(env);
+  const existing = await stub.getTrack();
+
   if (
     !isPlayingNow &&
     existing &&
@@ -194,11 +241,14 @@ async function handleSubmitListens(body, env) {
     existing.song === picked.song &&
     existing.artist === picked.artist;
 
-  const playingUntil = isPlayingNow
-    ? now + clamp(picked.durationMs ?? DEFAULT_PLAYING_TTL_MS, MIN_PLAYING_TTL_MS, MAX_PLAYING_TTL_MS)
-    : sameTrack && typeof existing.playing_until === "number" && existing.playing_until > now
-      ? existing.playing_until
-      : 0;
+  let lastUpdated;
+  if (isPlayingNow) {
+    lastUpdated = now;
+  } else if (listenType === "single" && now - picked.listenedAt < LIVE_SINGLE_THRESHOLD_MS) {
+    lastUpdated = now;
+  } else {
+    lastUpdated = picked.listenedAt;
+  }
 
   let url = picked.url ?? (sameTrack ? existing.url ?? null : null);
   let albumArt = sameTrack ? existing.album_art ?? null : null;
@@ -221,12 +271,11 @@ async function handleSubmitListens(body, env) {
     album: picked.album,
     album_art: albumArt,
     url,
-    listened_at: picked.listenedAt,
-    playing_until: playingUntil,
-    updated_at: now,
+    listened_at: isPlayingNow ? now : picked.listenedAt,
+    last_updated: lastUpdated,
   };
 
-  await env.SONG_CACHE.put(CACHE_KEY, JSON.stringify(record));
+  await stub.setTrack(record);
 }
 
 function toListenBrainzListen(record, includeTimestamp = true) {
@@ -242,7 +291,7 @@ function toListenBrainzListen(record, includeTimestamp = true) {
   };
 }
 
-async function handleListenBrainzApi(request, env, ctx, options = {}) {
+async function handleListenBrainzApi(request, env, options = {}) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -292,12 +341,10 @@ async function handleListenBrainzApi(request, env, ctx, options = {}) {
   const userMatch = path.match(/^\/1\/user\/([^/]+)\/(playing-now|listens|listen-count)$/);
   if (userMatch && request.method === "GET") {
     const [, userName, endpoint] = userMatch;
-    const stored = await readStoredTrack(env);
+    const stored = await getStateStub(env).getTrack();
 
     if (endpoint === "playing-now") {
-      const isPlaying = Boolean(
-        stored?.song && stored.playing_until && Date.now() < stored.playing_until,
-      );
+      const isPlaying = isCurrentlyPlaying(stored);
       return jsonResponse({
         payload: {
           count: isPlaying ? 1 : 0,
@@ -335,7 +382,7 @@ async function handleListenBrainzApi(request, env, ctx, options = {}) {
 export class GatewayMiddleware extends WorkerEntrypoint {
   async handle(request, _context, _next) {
     try {
-      return await handleListenBrainzApi(request, this.env, this.ctx, {
+      return await handleListenBrainzApi(request, this.env, {
         requireConfiguredSecret: false,
       });
     } catch (error) {
@@ -353,7 +400,7 @@ export default {
 
     const url = new URL(request.url);
     if (url.pathname.startsWith("/1/")) {
-      return handleListenBrainzApi(request, env, ctx, {
+      return handleListenBrainzApi(request, env, {
         requireConfiguredSecret: true,
       });
     }
@@ -366,7 +413,8 @@ export default {
     }
 
     try {
-      const stored = await readStoredTrack(env);
+      const stub = getStateStub(env);
+      let stored = await stub.getTrack();
       if (!stored?.song) {
         return jsonResponse(
           { playing: false },
@@ -379,18 +427,25 @@ export default {
         try {
           const found = await lookupAppleMusicMetadata(stored.song, stored.artist);
           if (found && (found.url || found.album_art)) {
-            stored.url ??= found.url ?? null;
-            stored.album_art ??= found.album_art ?? null;
-            ctx.waitUntil(env.SONG_CACHE.put(CACHE_KEY, JSON.stringify(stored)));
+            stored = {
+              ...stored,
+              url: stored.url ?? found.url ?? null,
+              album_art: stored.album_art ?? found.album_art ?? null,
+            };
+            ctx.waitUntil(
+              stub.enrichIfMatching(
+                stored.song,
+                stored.artist,
+                stored.last_updated,
+                found.url ?? null,
+                found.album_art ?? null,
+              ),
+            );
           }
         } catch (error) {
           console.error("Could not enrich track metadata on GET", error);
         }
       }
-
-      const playing = Boolean(
-        stored.playing_until && Date.now() < stored.playing_until,
-      );
 
       return jsonResponse(
         {
@@ -399,14 +454,14 @@ export default {
           album: stored.album ?? null,
           album_art: stored.album_art ?? null,
           url: stored.url ?? null,
-          playing,
+          playing: isCurrentlyPlaying(stored),
         },
         200,
         { ...CORS_HEADERS, "Cache-Control": "no-store" },
       );
     } catch (error) {
-      console.error("Music Worker error", error);
-      return new Response("Could not load listening history", {
+      console.error("Music State Worker error", error);
+      return new Response("Could not load listening state", {
         status: 500,
         headers: CORS_HEADERS,
       });
