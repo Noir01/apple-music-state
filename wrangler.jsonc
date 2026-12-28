@@ -1,9 +1,19 @@
 {
   "name": "apple-music-last-played",
   "main": "src/index.js",
-  "workers_dev": true,
+  "workers_dev": false,
   "preview_urls": false,
-  "compatibility_date": "2025-03-27",
+  "compatibility_date": "2026-12-28",
+  "routes": [
+    {
+      "pattern": "music.srivastava.dev",
+      "custom_domain": true
+    },
+    {
+      "pattern": "music.noir.ac",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,
@@ -21,7 +31,8 @@
   },
   "kv_namespaces": [
     {
-      "binding": "SONG_CACHE"
+      "binding": "SONG_CACHE",
+      "id": "b6b123954f0f4531b5a7f76f15026b26"
     }
   ],
   "placement": {
