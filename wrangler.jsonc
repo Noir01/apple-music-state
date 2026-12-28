@@ -37,14 +37,12 @@
       }
     ]
   },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": [
-        "MusicState"
-      ]
+  "exports": {
+    "MusicState": {
+      "type": "durable-object",
+      "storage": "sqlite"
     }
-  ],
+  },
   "placement": {
     "mode": "smart"
   },
